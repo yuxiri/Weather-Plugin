@@ -15,6 +15,7 @@ import {
 } from './lib/alerts.js';
 import { getWeather, localDateTime, resolveCity } from './lib/weather.js';
 import { SubscriptionStore, subscriptionKey } from './lib/subscriptions.js';
+import { ScheduledDeliveryRetry } from './lib/delivery-retry.js';
 import { WeatherSettingsStore } from './lib/settings.js';
 import { ChatPreferencesStore } from './lib/preferences.js';
 import {
@@ -30,6 +31,7 @@ import { helpImageView } from './lib/help-content.js';
 import { parseReportCommand, reportTimePatch } from './lib/report-commands.js';
 
 const store = new SubscriptionStore();
+const scheduledDeliveryRetry = new ScheduledDeliveryRetry();
 const settingsStore = new WeatherSettingsStore();
 const preferencesStore = new ChatPreferencesStore();
 const root = fileURLToPath(new URL('./resources/', import.meta.url));
@@ -863,10 +865,14 @@ export class WeatherPanel extends plugin {
             const currentMinutes = Number(local.time.slice(0, 2)) * 60 + Number(local.time.slice(3));
             const dueMinutes = Number(sub.time.slice(0, 2)) * 60 + Number(sub.time.slice(3));
             if (currentMinutes >= dueMinutes && currentMinutes < dueMinutes + 60 && sub.lastSentDate !== local.date) {
-              const weather = await weatherFor(sub.location);
-              const image = segment.image(await imageOfWeather(sub.location, weatherSettings, preferences.theme, weather));
-              await sendToChat(target, image);
-              await store.markSent(subscriptionKey(sub), local.date);
+              const retryKey = [subscriptionKey(sub), 'daily', local.date, sub.time, sub.location.latitude, sub.location.longitude].join(':');
+              const deadline = now - now % 60000 + (dueMinutes + 60 - currentMinutes) * 60000;
+              const sent = await scheduledDeliveryRetry.run(retryKey, async () => {
+                const weather = await weatherFor(sub.location);
+                const image = segment.image(await imageOfWeather(sub.location, weatherSettings, preferences.theme, weather));
+                await sendToChat(target, image);
+              }, { now, deadline });
+              if (sent) await store.markSent(subscriptionKey(sub), local.date);
             }
           }
 
@@ -880,17 +886,21 @@ export class WeatherPanel extends plugin {
             if (!preferences[timeKey] || preferences[dateKey] === local.date) continue;
             const dueMinutes = Number(preferences[timeKey].slice(0, 2)) * 60 + Number(preferences[timeKey].slice(3));
             if (currentMinutes < dueMinutes || currentMinutes >= dueMinutes + 5) continue;
-            const weather = await weatherFor(location);
-            const day = kind === 'evening' ? weather.days[1] || weather.days[0] : weather.days[0];
-            const label = kind === 'evening' ? '明天' : '今天';
-            const title = kind === 'evening' ? '天气晚报' : '天气早报';
-            const image = segment.image(await imageOfInfo(`${location.name}${title}`, [
-              `${label}：${weatherDescription(day)} · ${day.low ?? '—'}°C 至 ${day.high ?? '—'}°C`,
-              precipitationForecastText(day),
-              `风速 ${weather.wind} 公里/小时 · 紫外线 ${day.uv ?? weather.uv}`, `日出 ${weather.sunrise} · 日落 ${weather.sunset}`,
-            ]));
-            await sendToChat(target, image);
-            preferences = await preferencesStore.set(target, { [dateKey]: local.date });
+            const retryKey = [subscriptionKey(target), kind, local.date, preferences[timeKey], location.latitude, location.longitude].join(':');
+            const deadline = now - now % 60000 + (dueMinutes + 5 - currentMinutes) * 60000;
+            const sent = await scheduledDeliveryRetry.run(retryKey, async () => {
+              const weather = await weatherFor(location);
+              const day = kind === 'evening' ? weather.days[1] || weather.days[0] : weather.days[0];
+              const label = kind === 'evening' ? '明天' : '今天';
+              const title = kind === 'evening' ? '天气晚报' : '天气早报';
+              const image = segment.image(await imageOfInfo(`${location.name}${title}`, [
+                `${label}：${weatherDescription(day)} · ${day.low ?? '—'}°C 至 ${day.high ?? '—'}°C`,
+                precipitationForecastText(day),
+                `风速 ${weather.wind} 公里/小时 · 紫外线 ${day.uv ?? weather.uv}`, `日出 ${weather.sunrise} · 日落 ${weather.sunset}`,
+              ]));
+              await sendToChat(target, image);
+            }, { now, deadline });
+            if (sent) preferences = await preferencesStore.set(target, { [dateKey]: local.date });
           }
 
           if (!checkAlerts) continue;
